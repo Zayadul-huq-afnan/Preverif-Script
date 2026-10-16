@@ -1,0 +1,456 @@
+(*              ---> Protocol Flow <---
+
+    Parties:
+      I  = Issuer
+      L  = Ledger
+      U  = User (Holder)
+      A  = Verifier Agent
+      V  = Verifier (BLE endpoint)
+      G  = Gateway (SMS)
+      C  = Cloud
+      M  = Mediator (DIDComm)
+
+    Issuance:
+    (1)  I → L : ReqNYM ;  L → I : ResNYM
+    (2)  I → U : [InvI]_OOB
+    (3)  U → I : [ReqDX]_DIDComm/M ;  I → U : [ResDX]_DIDComm/M
+    (4)  I → U : [Resissue]_DIDComm/M
+
+    Verification setup:
+    (5)  A → V : [InvA]_OOB
+    (6)  V → A : [ReqDX]_DIDComm/M ;  A → V : [ResDX]_DIDComm/M
+
+    BLE presentation + remote verify:
+    (7)  V → U : [InvBLE_V]_QR
+    (8)  U → V : [ReqDX]_BLE ;  V → U : [ResDX]_BLE
+    (9)  U → V : [ResBLE]_BLE
+    (10) V : σV ← Sign(skVed, VCUI ∥ replyToV)
+    (11) V : Reqverify ← Pack(⟨VCUI, replyToV, σV⟩, pkA)
+    (12) V → G : [smsParts(Reqverify)]_SMS
+    (13) G : Assemble(Reqverify)
+    (14) G → C : [Reqverify]_HTTPS
+    (15) C → A : [Reqverify]_HTTPS ;  A : Unpack
+    (16) A ↔ L : Resolve(DIDI), b ← VerifyVC(VCUI)
+    (17) C : Resverify ← Pack(result, pkVed)
+    (18) C → G : [Resverify]_HTTPS
+    (19) G → V : [smsParts(Resverify)]_SMS
+    (20) V : Unpack(Resverify)
+
+    DIDComm/M is modeled as: encrypt((dest, encrypt(payload, pkDest)), pkM);
+    M unwraps the outer layer and forwards the inner ciphertext.
+*)
+
+
+free c: channel.
+
+type host.
+type nonce.
+type pkey.
+type skey.
+
+
+fun pk(skey): pkey.
+fun encrypt(bitstring, pkey): bitstring.
+reduc forall x: bitstring, y: skey; decrypt(encrypt(x,pk(y)),y) = x.
+
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m,k), pk(k)) = m.
+
+fun hash(bitstring): bitstring.
+
+
+not attacker(new skI).
+not attacker(new skL).
+not attacker(new skU).
+not attacker(new skA).
+not attacker(new skV).
+not attacker(new skVed).
+not attacker(new skG).
+not attacker(new skC).
+not attacker(new skM).
+
+
+free I, L, U, A, V, G, C, M: host.
+
+free nymReq, DIDI, InvI, InvA, InvBLE,
+     ReqDX_UI, ResDX_IU, ReqDX_VA, ResDX_AV, ReqDX_UV, ResDX_VU,
+     VCUI, replyToV, resultTrue : bitstring[private].
+
+query attacker(DIDI);
+      attacker(VCUI);
+      attacker(resultTrue);
+      attacker(replyToV).
+
+
+(* --- Events --- *)
+(* (1)  beginNym / endNym *)
+(* (4)  beginIssue / endIssue *)
+(* (9)  beginPresent / endPresent *)
+(* (16) beginVerify / endVerify *)
+(* (20) endVerifyResult *)
+
+event beginNym(nonce).
+event endNym(nonce).
+event beginIssue(nonce).
+event endIssue(nonce).
+event beginPresent(nonce).
+event endPresent(nonce).
+event beginVerify(nonce).
+event endVerify(nonce).
+event endVerifyResult(nonce).
+
+
+query ns: nonce;
+      event(endNym(ns)) ==> event(beginNym(ns)).
+
+query ns: nonce;
+      event(endIssue(ns)) ==> event(beginIssue(ns)).
+
+query ns: nonce;
+      event(endPresent(ns)) ==> event(beginPresent(ns)).
+
+query ns: nonce;
+      event(endVerify(ns)) ==> event(beginVerify(ns)).
+
+query ns: nonce;
+      event(endPresent(ns)) ==> event(endIssue(ns)).
+
+query ns: nonce;
+      event(endVerifyResult(ns)) ==> event(endPresent(ns)).
+
+query ns: nonce;
+      event(endVerifyResult(ns)) ==> event(endVerify(ns)).
+
+query ns: nonce;
+      event(endVerifyResult(ns)) ==> event(beginVerify(ns)).
+
+
+(* ========== Issuer I ========== *)
+let processI(skI: skey, pkL: pkey, pkU: pkey, pkM: pkey) =
+    in(c, (xL: host, xU: host, xM: host));
+    if (xL = L) then
+    if (xU = U) then
+    if (xM = M) then
+    let pkI = pk(skI) in
+    new N1: nonce;
+    event beginNym(N1);
+
+    (* (1) ReqNYM *)
+    out(c, encrypt((N1, sign(nymReq, skI), hash(nymReq)), pkL));
+
+    (* (1) ResNYM *)
+    in(c, encResNym: bitstring);
+    let (xN1: nonce, signedDIDI: bitstring, hashedDIDI: bitstring) = decrypt(encResNym, skI) in
+    let (gotDIDI: bitstring) = checksign(signedDIDI, pkL) in
+    if (hashedDIDI = hash(gotDIDI)) then
+    if (xN1 = N1) then
+    if (gotDIDI = DIDI) then
+    event endNym(N1);
+
+    (* (2) InvI OOB *)
+    out(c, encrypt((N1, sign(InvI, skI), hash(InvI)), pkU));
+
+    (* (3) ReqDX (inner ciphertext from M) *)
+    in(c, encReqDX: bitstring);
+    let (yN1: nonce, signedReqDX: bitstring, hashedReqDX: bitstring) = decrypt(encReqDX, skI) in
+    let (MreqDX: bitstring) = checksign(signedReqDX, pkU) in
+    if (hashedReqDX = hash(MreqDX)) then
+    if (yN1 = N1) then
+    if (MreqDX = ReqDX_UI) then
+    (* (3) ResDX via M *)
+    out(c, encrypt((U, encrypt((N1, sign(ResDX_IU, skI), hash(ResDX_IU)), pkU)), pkM));
+
+    event beginIssue(N1);
+    (* (4) Resissue = Pack(DIDI, VCUI) via M *)
+    out(c, encrypt((U, encrypt((N1, sign((DIDI, VCUI), skI), hash((DIDI, VCUI))), pkU)), pkM)).
+
+
+(* ========== Ledger L ========== *)
+let processL(skL: skey, pkI: pkey, pkA: pkey) =
+    in(c, (xI: host, xA: host));
+    if (xI = I) then
+    if (xA = A) then
+    let pkL = pk(skL) in
+
+    (* (1) *)
+    in(c, encReqNym: bitstring);
+    let (N1: nonce, signedNym: bitstring, hashedNym: bitstring) = decrypt(encReqNym, skL) in
+    let (Mnym: bitstring) = checksign(signedNym, pkI) in
+    if (hashedNym = hash(Mnym)) then
+    if (Mnym = nymReq) then
+    out(c, encrypt((N1, sign(DIDI, skL), hash(DIDI)), pkI));
+
+    (* (16) Resolve / VerifyVC *)
+    in(c, encResolve: bitstring);
+    let (zN1: nonce, signedVC: bitstring, hashedVC: bitstring) = decrypt(encResolve, skL) in
+    let (Mvc: bitstring) = checksign(signedVC, pkA) in
+    if (hashedVC = hash(Mvc)) then
+    if (Mvc = (DIDI, VCUI)) then
+    event endVerify(zN1);
+    out(c, encrypt((zN1, sign((DIDI, VCUI, resultTrue), skL), hash((DIDI, VCUI, resultTrue))), pkA)).
+
+
+(* ========== Mediator M (DIDComm forwarder) ========== *)
+let processM(skM: skey) =
+    in(c, xany: host);
+    let pkM = pk(skM) in
+
+    (* Forward U → I *)
+    in(c, enc1: bitstring);
+    let (=I, inner1: bitstring) = decrypt(enc1, skM) in
+    out(c, inner1);
+
+    (* Forward I → U (ResDX) *)
+    in(c, enc2: bitstring);
+    let (=U, inner2: bitstring) = decrypt(enc2, skM) in
+    out(c, inner2);
+
+    (* Forward I → U (Resissue) *)
+    in(c, enc3: bitstring);
+    let (=U, inner3: bitstring) = decrypt(enc3, skM) in
+    out(c, inner3);
+
+    (* Forward V → A *)
+    in(c, enc4: bitstring);
+    let (=A, inner4: bitstring) = decrypt(enc4, skM) in
+    out(c, inner4);
+
+    (* Forward A → V *)
+    in(c, enc5: bitstring);
+    let (=V, inner5: bitstring) = decrypt(enc5, skM) in
+    out(c, inner5).
+
+
+(* ========== User / Holder U ========== *)
+let processU(skU: skey, pkI: pkey, pkV: pkey, pkM: pkey) =
+    in(c, (xI: host, xV: host, xM: host));
+    if (xI = I) then
+    if (xV = V) then
+    if (xM = M) then
+    let pkU = pk(skU) in
+
+    (* (2) InvI *)
+    in(c, encInvI: bitstring);
+    let (N1: nonce, signedInvI: bitstring, hashedInvI: bitstring) = decrypt(encInvI, skU) in
+    let (Minv: bitstring) = checksign(signedInvI, pkI) in
+    if (hashedInvI = hash(Minv)) then
+    if (Minv = InvI) then
+    (* (3) ReqDX via M *)
+    out(c, encrypt((I, encrypt((N1, sign(ReqDX_UI, skU), hash(ReqDX_UI)), pkI)), pkM));
+
+    (* (3) ResDX *)
+    in(c, encResDX: bitstring);
+    let (xN1: nonce, signedResDX: bitstring, hashedResDX: bitstring) = decrypt(encResDX, skU) in
+    let (MresDX: bitstring) = checksign(signedResDX, pkI) in
+    if (hashedResDX = hash(MresDX)) then
+    if (xN1 = N1) then
+    if (MresDX = ResDX_IU) then
+
+    (* (4) Resissue *)
+    in(c, encIssue: bitstring);
+    let (yN1: nonce, signedIssue: bitstring, hashedIssue: bitstring) = decrypt(encIssue, skU) in
+    let (Missue: bitstring) = checksign(signedIssue, pkI) in
+    if (hashedIssue = hash(Missue)) then
+    if (yN1 = N1) then
+    if (Missue = (DIDI, VCUI)) then
+    event endIssue(N1);
+
+    (* (7) InvBLE QR (nonce on invite is not the issuance session) *)
+    in(c, encInvBLE: bitstring);
+    let (nBLE: nonce, signedInvBLE: bitstring, hashedInvBLE: bitstring) = decrypt(encInvBLE, skU) in
+    let (MinvBLE: bitstring) = checksign(signedInvBLE, pkV) in
+    if (hashedInvBLE = hash(MinvBLE)) then
+    if (MinvBLE = InvBLE) then
+    (* (8) ReqDX BLE — bind issuance session N1 *)
+    out(c, encrypt((N1, sign(ReqDX_UV, skU), hash(ReqDX_UV)), pkV));
+
+    (* (8) ResDX BLE *)
+    in(c, encResDXBLE: bitstring);
+    let (wN1: nonce, signedResDXBLE: bitstring, hashedResDXBLE: bitstring) = decrypt(encResDXBLE, skU) in
+    let (MresDXBLE: bitstring) = checksign(signedResDXBLE, pkV) in
+    if (hashedResDXBLE = hash(MresDXBLE)) then
+    if (wN1 = N1) then
+    if (MresDXBLE = ResDX_VU) then
+    event beginPresent(N1);
+    (* (9) ResBLE *)
+    out(c, encrypt((N1, sign((DIDI, VCUI), skU), hash((DIDI, VCUI))), pkV)).
+
+
+(* ========== Verifier Agent A ========== *)
+let processA(skA: skey, pkV: pkey, pkVed: pkey, pkL: pkey, pkC: pkey, pkM: pkey) =
+    in(c, (xV: host, xL: host, xC: host, xM: host));
+    if (xV = V) then
+    if (xL = L) then
+    if (xC = C) then
+    if (xM = M) then
+    let pkA = pk(skA) in
+
+    (* (5) InvA *)
+    new Nsetup: nonce;
+    out(c, encrypt((Nsetup, sign(InvA, skA), hash(InvA)), pkV));
+
+    (* (6) ReqDX from M *)
+    in(c, encReqDXVA: bitstring);
+    let (nVA: nonce, signedReqDXVA: bitstring, hashedReqDXVA: bitstring) = decrypt(encReqDXVA, skA) in
+    let (MreqVA: bitstring) = checksign(signedReqDXVA, pkV) in
+    if (hashedReqDXVA = hash(MreqVA)) then
+    if (MreqVA = ReqDX_VA) then
+    (* (6) ResDX via M *)
+    out(c, encrypt((V, encrypt((nVA, sign(ResDX_AV, skA), hash(ResDX_AV)), pkV)), pkM));
+
+    (* (15) Reqverify from C *)
+    in(c, encReqVerify: bitstring);
+    let (N1: nonce, signedPayload: bitstring, hashedPayload: bitstring,
+         sigmaV: bitstring) = decrypt(encReqVerify, skA) in
+    let (payload: bitstring) = checksign(signedPayload, pkV) in
+    if (hashedPayload = hash(payload)) then
+    if (payload = (DIDI, VCUI, replyToV)) then
+    if (checksign(sigmaV, pkVed) = hash((VCUI, replyToV))) then
+    event beginVerify(N1);
+    (* (16) Ask ledger *)
+    out(c, encrypt((N1, sign((DIDI, VCUI), skA), hash((DIDI, VCUI))), pkL));
+
+    in(c, encLedgerRes: bitstring);
+    let (rN1: nonce, signedResult: bitstring, hashedResult: bitstring) = decrypt(encLedgerRes, skA) in
+    let (Mresult: bitstring) = checksign(signedResult, pkL) in
+    if (hashedResult = hash(Mresult)) then
+    if (rN1 = N1) then
+    if (Mresult = (DIDI, VCUI, resultTrue)) then
+    out(c, encrypt((N1, sign(resultTrue, skA), hash(resultTrue)), pkC)).
+
+
+(* ========== Verifier device V ========== *)
+let processV(skV: skey, skVed: skey, pkU: pkey, pkA: pkey, pkG: pkey, pkM: pkey) =
+    in(c, (xU: host, xA: host, xG: host, xM: host));
+    if (xU = U) then
+    if (xA = A) then
+    if (xG = G) then
+    if (xM = M) then
+    let pkV = pk(skV) in
+
+    (* (5) InvA *)
+    in(c, encInvA: bitstring);
+    let (Nsetup: nonce, signedInvA: bitstring, hashedInvA: bitstring) = decrypt(encInvA, skV) in
+    let (MinvA: bitstring) = checksign(signedInvA, pkA) in
+    if (hashedInvA = hash(MinvA)) then
+    if (MinvA = InvA) then
+    (* (6) ReqDX via M *)
+    out(c, encrypt((A, encrypt((Nsetup, sign(ReqDX_VA, skV), hash(ReqDX_VA)), pkA)), pkM));
+
+    (* (6) ResDX *)
+    in(c, encResDXAV: bitstring);
+    let (nAV: nonce, signedResAV: bitstring, hashedResAV: bitstring) = decrypt(encResDXAV, skV) in
+    let (MresAV: bitstring) = checksign(signedResAV, pkA) in
+    if (hashedResAV = hash(MresAV)) then
+    if (MresAV = ResDX_AV) then
+
+    (* (7) InvBLE QR *)
+    out(c, encrypt((Nsetup, sign(InvBLE, skV), hash(InvBLE)), pkU));
+
+    (* (8) ReqDX BLE — session N1 from holder *)
+    in(c, encReqDXUV: bitstring);
+    let (N1: nonce, signedReqUV: bitstring, hashedReqUV: bitstring) = decrypt(encReqDXUV, skV) in
+    let (MreqUV: bitstring) = checksign(signedReqUV, pkU) in
+    if (hashedReqUV = hash(MreqUV)) then
+    if (MreqUV = ReqDX_UV) then
+    out(c, encrypt((N1, sign(ResDX_VU, skV), hash(ResDX_VU)), pkU));
+
+    (* (9) ResBLE *)
+    in(c, encResBLE: bitstring);
+    let (pN1: nonce, signedBLE: bitstring, hashedBLE: bitstring) = decrypt(encResBLE, skV) in
+    let (Mble: bitstring) = checksign(signedBLE, pkU) in
+    if (hashedBLE = hash(Mble)) then
+    if (pN1 = N1) then
+    if (Mble = (DIDI, VCUI)) then
+    event endPresent(N1);
+
+    (* (10)-(12) Sign + SMS to Gateway *)
+    let sigmaV: bitstring = sign(hash((VCUI, replyToV)), skVed) in
+    out(c, encrypt((N1, sign((DIDI, VCUI, replyToV), skV), hash((DIDI, VCUI, replyToV)), sigmaV), pkG));
+
+    (* (19)-(20) *)
+    in(c, encResVerify: bitstring);
+    let (qN1: nonce, signedResVerify: bitstring, hashedResVerify: bitstring) = decrypt(encResVerify, skV) in
+    let (MresV: bitstring) = checksign(signedResVerify, pkG) in
+    if (hashedResVerify = hash(MresV)) then
+    if (qN1 = N1) then
+    if (MresV = resultTrue) then
+    event endVerifyResult(N1).
+
+
+(* ========== Gateway G ========== *)
+let processG(skG: skey, pkV: pkey, pkC: pkey) =
+    in(c, (xV: host, xC: host));
+    if (xV = V) then
+    if (xC = C) then
+    let pkG = pk(skG) in
+
+    (* (12)-(14) *)
+    in(c, encSmsReq: bitstring);
+    let (N1: nonce, signedPayload: bitstring, hashedPayload: bitstring,
+         sigmaV: bitstring) = decrypt(encSmsReq, skG) in
+    let (payload: bitstring) = checksign(signedPayload, pkV) in
+    if (hashedPayload = hash(payload)) then
+    out(c, encrypt((N1, signedPayload, hashedPayload, sigmaV), pkC));
+
+    (* (18)-(19) *)
+    in(c, encHttpsRes: bitstring);
+    let (rN1: nonce, signedResult: bitstring, hashedResult: bitstring) = decrypt(encHttpsRes, skG) in
+    let (Mresult: bitstring) = checksign(signedResult, pkC) in
+    if (hashedResult = hash(Mresult)) then
+    if (rN1 = N1) then
+    out(c, encrypt((N1, sign(Mresult, skG), hash(Mresult)), pkV)).
+
+
+(* ========== Cloud C ========== *)
+let processC(skC: skey, pkG: pkey, pkA: pkey) =
+    in(c, (xG: host, xA: host));
+    if (xG = G) then
+    if (xA = A) then
+    let pkC = pk(skC) in
+
+    (* (14)-(15) *)
+    in(c, encReq: bitstring);
+    let (N1: nonce, signedPayload: bitstring, hashedPayload: bitstring,
+         sigmaV: bitstring) = decrypt(encReq, skC) in
+    out(c, encrypt((N1, signedPayload, hashedPayload, sigmaV), pkA));
+
+    in(c, encFromA: bitstring);
+    let (aN1: nonce, signedResult: bitstring, hashedResult: bitstring) = decrypt(encFromA, skC) in
+    let (Mresult: bitstring) = checksign(signedResult, pkA) in
+    if (hashedResult = hash(Mresult)) then
+    if (aN1 = N1) then
+    if (Mresult = resultTrue) then
+    (* (17)-(18) *)
+    out(c, encrypt((N1, sign(resultTrue, skC), hash(resultTrue)), pkG)).
+
+
+process
+    new skI: skey;
+    new skL: skey;
+    new skU: skey;
+    new skA: skey;
+    new skV: skey;
+    new skVed: skey;
+    new skG: skey;
+    new skC: skey;
+    new skM: skey;
+
+    let pkI = pk(skI) in out(c, pkI);
+    let pkL = pk(skL) in out(c, pkL);
+    let pkU = pk(skU) in out(c, pkU);
+    let pkA = pk(skA) in out(c, pkA);
+    let pkV = pk(skV) in out(c, pkV);
+    let pkVed = pk(skVed) in out(c, pkVed);
+    let pkG = pk(skG) in out(c, pkG);
+    let pkC = pk(skC) in out(c, pkC);
+    let pkM = pk(skM) in out(c, pkM);
+
+    ( (!processI(skI, pkL, pkU, pkM))
+    | (!processL(skL, pkI, pkA))
+    | (!processM(skM))
+    | (!processU(skU, pkI, pkV, pkM))
+    | (!processA(skA, pkV, pkVed, pkL, pkC, pkM))
+    | (!processV(skV, skVed, pkU, pkA, pkG, pkM))
+    | (!processG(skG, pkV, pkC))
+    | (!processC(skC, pkG, pkA)) )
