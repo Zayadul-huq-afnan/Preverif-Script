@@ -38,6 +38,16 @@
 
     DIDComm/M is modeled as: encrypt((dest, encrypt(payload, pkDest)), pkM);
     M unwraps the outer layer and forwards the inner ciphertext.
+
+    Modelling assumptions:
+      - Honest parties: I, L, U, A, V, G, C, M. Their long-term keys are not leaked.
+      - The attacker controls the public network (Dolev--Yao).
+      - DIDI is a public ledger identifier: after nym registration the ledger
+        publishes DIDI so that any reader can resolve it.
+      - Ledger channel: nym writes and A--L verification requests are
+        authenticated/confidential to L; DID resolution itself is a public read.
+      - Authenticity is checked with both correspondence and injective
+        correspondence queries over the session nonce.
 *)
 
 
@@ -72,12 +82,17 @@ not attacker(new skM).
 
 free I, L, U, A, V, G, C, M: host.
 
-free nymReq, DIDI, InvI, InvA, InvBLE,
-     ReqDX_UI, ResDX_IU, ReqDX_VA, ResDX_AV, ReqDX_UV, ResDX_VU,
-     VCUI, replyToV, resultTrue : bitstring[private].
+(* Public ledger identifier (published after nym registration). *)
+free DIDI: bitstring.
 
-query attacker(DIDI);
-      attacker(VCUI);
+(* Protocol tags and invitations; not secrecy goals. *)
+free nymReq, InvI, InvA, InvBLE,
+     ReqDX_UI, ResDX_IU, ReqDX_VA, ResDX_AV, ReqDX_UV, ResDX_VU : bitstring.
+
+(* Holder credential and verifier-side secrets. DIDI is intentionally omitted. *)
+free VCUI, replyToV, resultTrue : bitstring[private].
+
+query attacker(VCUI);
       attacker(resultTrue);
       attacker(replyToV).
 
@@ -124,6 +139,11 @@ query ns: nonce;
 query ns: nonce;
       event(endVerifyResult(ns)) ==> event(beginVerify(ns)).
 
+query ns: nonce;
+      inj-event(endNym(ns)) ==> inj-event(beginNym(ns)).
+
+query ns: nonce;
+      inj-event(endVerifyResult(ns)) ==> inj-event(endPresent(ns)).
 
 (* ========== Issuer I ========== *)
 let processI(skI: skey, pkL: pkey, pkU: pkey, pkM: pkey) =
@@ -172,15 +192,17 @@ let processL(skL: skey, pkI: pkey, pkA: pkey) =
     if (xA = A) then
     let pkL = pk(skL) in
 
-    (* (1) *)
+    (* (1) Authenticated nym write; DIDI is then published for public resolution. *)
     in(c, encReqNym: bitstring);
     let (N1: nonce, signedNym: bitstring, hashedNym: bitstring) = decrypt(encReqNym, skL) in
     let (Mnym: bitstring) = checksign(signedNym, pkI) in
     if (hashedNym = hash(Mnym)) then
     if (Mnym = nymReq) then
+    out(c, DIDI);
+    out(c, (DIDI, pkI));
     out(c, encrypt((N1, sign(DIDI, skL), hash(DIDI)), pkI));
 
-    (* (16) Resolve / VerifyVC *)
+    (* (16) Authenticated A--L verification after public resolution. *)
     in(c, encResolve: bitstring);
     let (zN1: nonce, signedVC: bitstring, hashedVC: bitstring) = decrypt(encResolve, skL) in
     let (Mvc: bitstring) = checksign(signedVC, pkA) in
